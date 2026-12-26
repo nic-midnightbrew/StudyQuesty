@@ -146,7 +146,7 @@ function focus() {
     '<div class="segmented seg-mode">' + [['focus', 'Foco'], ['short', 'Pausa curta'], ['long', 'Pausa longa']].map(([v, n]) => btn(n, 'timer-mode', timer.mode === v ? 'active' : '', 'data-mode="' + v + '"')).join('') + '</div>' +
     '<div class="timer-ring area-ring-' + timer.area + '" id="timer-ring"><div class="timer-center"><strong id="timer-clock">25:00</strong><small id="timer-status">Pronto para começar</small></div></div>' +
     (timer.task ? '<p class="desc focus-task">Tarefa: <strong>' + esc(timer.task) + '</strong> ' + btn('×', 'clear-focus-task', 'text-btn', 'aria-label="Tirar a tarefa da sessão"') + '</p>' : '') +
-    subjectCtl + '<div class="focus-actions">' + btn('▷ Iniciar', 'timer-start', 'primary', 'id="timer-start"') + btn('↻ Reiniciar', 'timer-reset', 'secondary') + '</div><div class="spacer"></div>' + btn('Configurar duração', 'timer-config', 'text-btn') + '</section>' +
+    subjectCtl + '<div class="focus-actions">' + btn('▷ Iniciar', 'timer-start', 'primary', 'id="timer-start"') + btn('↻ Reiniciar', 'timer-reset', 'secondary') + '</div><div class="spacer"></div>' + btn('Configurar duração', 'timer-config', 'text-btn') + ' &middot; ' + btn('Testar alertas', 'test-alert', 'text-btn') + '</section>' +
     '<div class="stack"><section class="panel">' + panelHead('Foco de hoje', 'Tempo registrado nas sessões') +
     '<div class="focus-kpi"><div><small>Estudo</small><div class="kpi-number purple">' + timeLabel(eToday) + '</div>' + progress(eToday / state.daily * 100) + '<small>Meta: ' + timeLabel(state.daily) + '</small></div>' +
     '<div><small>Trabalho</small><div class="kpi-number blue-text">' + timeLabel(wToday) + '</div><div class="progress progress-trabalho"><span style="width:' + Math.min(100, wToday / state.dailyWork * 100) + '%"></span></div><small>Meta: ' + timeLabel(state.dailyWork) + '</small></div></div>' +
@@ -325,7 +325,12 @@ function projectModal(p) {
 
 // ---------- Timer ----------
 let alarmContext;
-let askedForNotifications = false;
+let permissionRequest;
+const alertWorker = navigator.serviceWorker && location.protocol !== 'file:'
+  ? navigator.serviceWorker.register('./alerts-sw.js')
+      .then(() => navigator.serviceWorker.ready)
+      .catch(error => console.warn('Registro de notificações indisponível', error))
+  : null;
 
 function prepareAlerts() {
   try {
@@ -336,23 +341,45 @@ function prepareAlerts() {
     }
   } catch { /* O navegador pode bloquear o áudio. */ }
 
-  if (!askedForNotifications && window.isSecureContext && window.Notification &&
+  if (!permissionRequest && window.isSecureContext && window.Notification &&
       Notification.permission === 'default') {
-    askedForNotifications = true;
-    Notification.requestPermission().catch(() => {});
+    permissionRequest = Notification.requestPermission()
+      .catch(() => toast('Não foi possível pedir permissão para notificações.'))
+      .finally(() => { permissionRequest = null; });
   }
 }
 
-function notifyTimerEnd() {
-  const title = timer.mode === 'focus' ? 'Foco concluído!' : 'Pausa concluída!';
-  if (window.Notification && Notification.permission === 'granted') {
-    try {
-      new Notification(title, { body: 'StudyQuest', icon: 'icon.png', tag: 'studyquest-timer' });
-    } catch { /* Alguns dispositivos aceitam apenas notificações via service worker. */ }
+async function sendAlert(title) {
+  await permissionRequest;
+  if (!window.Notification || !window.isSecureContext) {
+    toast('Notificações indisponíveis. Abra o site por HTTPS.');
+    return;
   }
+  if (Notification.permission !== 'granted') {
+    toast('Permita notificações nas configurações deste site.');
+    return;
+  }
+  const options = { body: 'StudyQuest', icon: new URL('icon.png', location.href).href };
+  const failed = () => toast('Falha ao enviar. Confira as notificações do navegador e do sistema.');
+  try {
+    const worker = await Promise.race([alertWorker, new Promise(resolve => setTimeout(resolve, 2000))]);
+    if (worker) return await worker.showNotification(title, options);
+  } catch (error) {
+    console.warn('Tentando notificação direta', error);
+  }
+  try {
+    const notice = new Notification(title, options);
+    notice.onerror = failed;
+    notice.onclick = () => { window.focus(); notice.close(); };
+  } catch {
+    failed();
+  }
+}
 
+async function playAlarm() {
   const ctx = alarmContext;
-  if (!ctx || ctx.state !== 'running') return;
+  if (!ctx) return;
+  if (ctx.state !== 'running') await ctx.resume();
   for (let i = 0; i < 3; i++) {
     const start = ctx.currentTime + i * 0.4;
     const tone = ctx.createOscillator();
@@ -390,10 +417,12 @@ function tick() {
     if (before < goal && studied(today, area) >= goal) reward(50, 10);
     toast('Sessão concluída! +' + mins + ' XP');
   } else toast('Pausa concluída!');
+  sendAlert(timer.mode === 'focus' ? 'Foco concluído!' : 'Pausa concluída!');
+  playAlarm().catch(() => toast('Som bloqueado pelo navegador.'));
   render();
-  notifyTimerEnd();
 }
 setInterval(tick, 250);
+document.addEventListener('visibilitychange', tick);
 
 document.addEventListener('change', e => {
   if (e.target.id === 'timer-subject') { timer.subject = e.target.value; save(); }
@@ -409,6 +438,11 @@ document.addEventListener('click', e => {
   const a = el.dataset.action, key = el.dataset.id;
   const t = state.tasks.find(x => x.id === key), g = state.goals.find(x => x.id === key), r = state.trails.find(x => x.id === key), p = project(key);
   switch (a) {
+    case 'test-alert':
+      prepareAlerts();
+      sendAlert('Teste de notificação');
+      playAlarm().catch(() => toast('Som bloqueado pelo navegador.'));
+      return;
     case 'new-task': taskModal(); return;
     case 'new-work-task': taskModal(null, { area: 'trabalho', project: el.dataset.project || (boardProject !== 'todos' && boardProject !== 'sem' ? boardProject : '') }); return;
     case 'edit-task': taskModal(t); return;
