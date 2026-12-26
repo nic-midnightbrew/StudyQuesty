@@ -112,8 +112,7 @@ function dashboard() {
     '<section class="panel">' + panelHead('Atividade semanal', 'Minutos de foco por dia', btn('Ver relatório', 'go-stats', 'text-btn')) + chart() + '</section></div>' +
     '<div class="stack"><section class="panel">' + panelHead('Prazos do trabalho', 'Atrasadas e próximos 7 dias', btn('Abrir quadro', 'go-board', 'text-btn')) + taskList(deadlines.slice(0, 5), 'Nenhum prazo de trabalho para os próximos dias.') + '</section>' +
     '<section class="panel">' + panelHead('Metas de estudo', active.length + (active.length === 1 ? ' meta ativa' : ' metas ativas'), btn('Ver todas', 'go-goals', 'text-btn')) + (active.length ? active.slice(0, 3).map(goalLine).join('') : '<div class="empty">Crie sua primeira meta.</div>') + '</section>' +
-    heatMap() +
-    '<section class="panel">' + panelHead('Quer começar, mas não sabe como?') + '<p class="desc">Escolha uma tarefa pequena e foque por apenas cinco minutos.</p><div class="spacer"></div>' + btn('✦ Começar por 5 minutos', 'quick-five') + '</section></div></div>';
+    heatMap() + '</div></div>';
 }
 
 function goals() {
@@ -325,6 +324,49 @@ function projectModal(p) {
 }
 
 // ---------- Timer ----------
+let alarmContext;
+let askedForNotifications = false;
+
+function prepareAlerts() {
+  try {
+    const Audio = window.AudioContext || window.webkitAudioContext;
+    if (Audio) {
+      alarmContext ??= new Audio();
+      alarmContext.resume().catch(() => {});
+    }
+  } catch { /* O navegador pode bloquear o áudio. */ }
+
+  if (!askedForNotifications && window.isSecureContext && window.Notification &&
+      Notification.permission === 'default') {
+    askedForNotifications = true;
+    Notification.requestPermission().catch(() => {});
+  }
+}
+
+function notifyTimerEnd() {
+  const title = timer.mode === 'focus' ? 'Foco concluído!' : 'Pausa concluída!';
+  if (window.Notification && Notification.permission === 'granted') {
+    try {
+      new Notification(title, { body: 'StudyQuest', icon: 'icon.png', tag: 'studyquest-timer' });
+    } catch { /* Alguns dispositivos aceitam apenas notificações via service worker. */ }
+  }
+
+  const ctx = alarmContext;
+  if (!ctx || ctx.state !== 'running') return;
+  for (let i = 0; i < 3; i++) {
+    const start = ctx.currentTime + i * 0.4;
+    const tone = ctx.createOscillator();
+    const gain = ctx.createGain();
+    tone.frequency.value = 880;
+    gain.gain.setValueAtTime(0, start);
+    gain.gain.linearRampToValueAtTime(0.18, start + 0.015);
+    gain.gain.exponentialRampToValueAtTime(0.0001, start + 0.32);
+    tone.connect(gain).connect(ctx.destination);
+    tone.start(start);
+    tone.stop(start + 0.33);
+  }
+}
+
 function timerMode(mode, seconds) { timer.mode = mode; timer.total = seconds || state.durations[mode] * 60; timer.left = timer.total; timer.running = false; timer.deadline = 0; render(); }
 function updateTimerUI() {
   const clock = $('#timer-clock'); if (!clock) return;
@@ -349,6 +391,7 @@ function tick() {
     toast('Sessão concluída! +' + mins + ' XP');
   } else toast('Pausa concluída!');
   render();
+  notifyTimerEnd();
 }
 setInterval(tick, 250);
 
@@ -403,15 +446,9 @@ document.addEventListener('click', e => {
     case 'go-goals': go('metas'); return;
     case 'go-board': go('trabalho'); return;
     case 'go-projects': go('projetos'); return;
-    case 'quick-five': {
-      if (timer.running) { go('pomodoro'); return; }
-      const nt = state.tasks.find(x => !x.done && x.date === today);
-      Object.assign(timer, nt ? { area: nt.area || 'estudo', subject: nt.area === 'trabalho' ? '' : nt.subject, project: nt.project || '', task: nt.title } : { task: '' });
-      timerMode('focus', 300); go('pomodoro'); return;
-    }
     case 'timer-area': timer.area = el.dataset.area; break;
     case 'timer-mode': if (timer.running && !confirm('Trocar modo e descartar esta sessão?')) return; timerMode(el.dataset.mode); return;
-    case 'timer-start': if (timer.running) { tick(); timer.running = false; } else { if (!timer.left) timer.left = timer.total; timer.running = true; timer.deadline = Date.now() + timer.left * 1000; } save(); updateTimerUI(); return;
+    case 'timer-start': if (timer.running) { tick(); timer.running = false; } else { prepareAlerts(); if (!timer.left) timer.left = timer.total; timer.running = true; timer.deadline = Date.now() + timer.left * 1000; } save(); updateTimerUI(); return;
     case 'timer-reset': timer.running = false; timer.left = timer.total; timer.deadline = 0; save(); updateTimerUI(); return;
     case 'timer-config': { const d = state.durations; modal('Configurar Pomodoro', field('Foco (minutos)', 'focus', d.focus, 'number', 'min="1" max="180"') + field('Pausa curta (minutos)', 'short', d.short, 'number', 'min="1" max="60"') + field('Pausa longa (minutos)', 'long', d.long, 'number', 'min="1" max="90"'), v => { if (timer.running && !confirm('Descartar a sessão em andamento?')) return false; state.durations = { focus: +v.focus, short: +v.short, long: +v.long }; timerMode(timer.mode); toast('Duração atualizada.'); }); return; }
     case 'daily-goal': modal('Metas diárias', field('Estudo: minutos por dia', 'daily', state.daily, 'number', 'min="5" max="720"') + field('Trabalho: minutos por dia', 'dailyWork', state.dailyWork, 'number', 'min="5" max="960"'), v => { state.daily = +v.daily; state.dailyWork = +v.dailyWork; toast('Metas diárias atualizadas.'); }); return;
